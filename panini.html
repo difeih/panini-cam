@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>帕尼尼投影</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:#0b0b0d;color:#e6e6e6;font:14px/1.4 system-ui,sans-serif;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100dvh}
+.tabs{display:flex;background:#151518}
+.tabs button{flex:1;padding:12px;background:none;border:0;border-bottom:2px solid transparent;color:#888;font-size:15px}
+.tabs button.on{color:#fff;border-color:#4d9fff}
+#stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;touch-action:none;user-select:none;-webkit-user-select:none}
+canvas{background:#000;display:block;touch-action:none}
+#hint{position:absolute;left:0;right:0;top:8px;text-align:center;color:#aaa;font-size:12px;pointer-events:none;text-shadow:0 0 4px #000}
+#panel{background:#151518;padding:8px 12px calc(8px + env(safe-area-inset-bottom));max-height:48dvh;overflow:auto}
+.row{display:flex;align-items:center;gap:8px;margin:4px 0}
+.row label{width:64px;color:#bbb;font-size:13px}
+.row output{width:52px;text-align:right;font-variant-numeric:tabular-nums}
+input[type=range]{flex:1;accent-color:#4d9fff;height:28px}
+button.b,select{background:#26262c;color:#eee;border:1px solid #37373f;border-radius:8px;padding:9px 12px;font-size:14px}
+button.b.on{background:#1d4f8f;border-color:#4d9fff}
+button.b.pri{background:#2a6fd6;border-color:#2a6fd6}
+.btns{display:flex;gap:8px;margin-top:6px;flex-wrap:wrap}
+.btns>*{flex:1;min-width:90px}
+.note{color:#8a8a93;font-size:12px;margin:4px 0}
+#msg{color:#ffb454;font-size:12px;min-height:16px}
+.hide{display:none!important}
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="tabs">
+    <button id="tabPhoto" class="on">本地照片</button>
+    <button id="tabCam">实时摄像头</button>
+  </div>
+  <div id="stage"><canvas id="cv"></canvas><div id="hint">长按画面对比原图 · 双指缩放</div></div>
+  <div id="panel">
+    <div id="photoCtl" class="btns" style="margin:0 0 4px">
+      <button class="b pri" id="pick">选择照片</button>
+      <input type="file" id="file" accept="image/jpeg,image/png,image/webp,image/*" class="hide">
+    </div>
+    <div id="camCtl" class="btns hide" style="margin:0 0 4px">
+      <select id="camSel"></select>
+      <button class="b pri" id="camStart">开启摄像头</button>
+      <button class="b" id="snap">抓拍</button>
+    </div>
+    <div id="camNote" class="note hide">提示：摄像头仅在 HTTPS 或 localhost 下可用；file:// 打开时浏览器会拒绝，请使用「本地照片」模式。</div>
+    <div class="row"><label>压缩 d</label><input type="range" id="d" min="0" max="1" step="0.01" value="0.8"><output id="dO"></output></div>
+    <div class="row"><label>FOV</label><input type="range" id="fov" min="70" max="140" step="1" value="115"><output id="fovO"></output></div>
+    <div class="row"><label>Zoom</label><input type="range" id="zoom" min="0.5" max="2" step="0.01" value="1"><output id="zoomO"></output></div>
+    <div class="btns">
+      <button class="b" id="auto">自动裁切黑边</button>
+      <button class="b" id="png">导出 PNG</button>
+      <button class="b" id="jpg">导出 JPEG</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+</div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const cv=$('cv');
+const gl=cv.getContext('webgl2',{preserveDrawingBuffer:true,antialias:false})||cv.getContext('webgl',{preserveDrawingBuffer:true,antialias:false});
+const isGL2=typeof WebGL2RenderingContext!=='undefined'&&gl instanceof WebGL2RenderingContext;
+const msg=t=>$('msg').textContent=t||'';
+if(!gl){msg('此浏览器不支持 WebGL');}
+
+/* ---------- Shader ----------
+ 逆帕尼尼映射。正向: S=(d+1)/(d+cosλ), x=S sinλ, y=S tanφ。
+ 令 a=x/(d+1)，由 x(d+c)=(d+1)s 且 s²+c²=1 得
+   (a²+1)c² + 2a²d·c + a²d²-1 = 0
+   c=cosλ=(-a²d+√(1+a²(1-d²)))/(a²+1)，  s=sinλ=a(d+c)
+ d=0 时 c=1/√(1+x²), tanλ=x → 恒等；d=1 时竖线保持笔直。
+ 再得 tanφ=y/S；直线性图像平面坐标 X=tanλ, Y=tanφ/cosλ。 */
+const VS=`attribute vec2 p;varying vec2 vUv;void main(){vUv=p*.5+.5;gl_Position=vec4(p,0.,1.);}`;
+const FS=`precision highp float;
+varying vec2 vUv;uniform sampler2D tex;
+uniform float d,tanH,zoom,A;
+void main(){
+  vec2 q=vUv*2.-1.;
+  float w=tanH/zoom;            // 输出半宽(帕尼尼平面)，d=0,zoom=1 时与输入一致
+  float x=q.x*w, y=q.y*w/A;
+  float a=x/(d+1.), a2=a*a;
+  float c=(-a2*d+sqrt(1.+a2*(1.-d*d)))/(a2+1.);
+  if(c<=0.0005){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+  float s=a*(d+c);
+  float S=(d+1.)/(d+c);
+  float X=s/c;                  // tanλ
+  float Y=(y/S)/c;              // tanφ / cosλ
+  vec2 uv=vec2(.5+.5*X/tanH, .5-.5*Y*A/tanH);
+  if(uv.x<0.||uv.x>1.||uv.y<0.||uv.y>1.){gl_FragColor=vec4(0.,0.,0.,1.);return;}
+  gl_FragColor=vec4(texture2D(tex,uv).rgb,1.);
+}`;
+let prog,loc={},tex;
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))throw gl.getShaderInfoLog(o);return o}
+if(gl){
+  prog=gl.createProgram();gl.attachShader(prog,sh(gl.VERTEX_SHADER,VS));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,FS));
+  gl.linkProgram(prog);gl.useProgram(prog);
+  const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  const pl=gl.getAttribLocation(prog,'p');gl.enableVertexAttribArray(pl);gl.vertexAttribPointer(pl,2,gl.FLOAT,false,0,0);
+  ['d','tanH','zoom','A','tex'].forEach(n=>loc[n]=gl.getUniformLocation(prog,n));
+  tex=gl.createTexture();
+}
+const MAXTEX=gl?Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),gl.getParameter(gl.MAX_VIEWPORT_DIMS)[0]):4096;
+
+/* ---------- State ---------- */
+const st={mode:'photo',img:null,imgW:0,imgH:0,name:'photo',stream:null,auto:false,compare:false,dirty:true,hasSrc:false};
+const P=()=>({d:+$('d').value,fov:+$('fov').value,zoom:+$('zoom').value});
+const aspect=()=>st.mode==='photo'?(st.imgW/st.imgH||1.5):((video.videoWidth/video.videoHeight)||1.333);
+const video=document.createElement('video');video.playsInline=true;video.muted=true;
+
+/* 自动裁切：求最大内接、与输入同宽高比的矩形对应的 zoom */
+function autoZoom(d,fovDeg,A){
+  const H=fovDeg*Math.PI/180,tH=Math.tan(H);
+  const xmax=(d+1)*Math.sin(H)/(d+Math.cos(H));
+  const ytop=w=>{const a=w/(d+1),a2=a*a;const c=(-a2*d+Math.sqrt(1+a2*(1-d*d)))/(a2+1);return (tH/A)*((d+1)/(d+c))*c;};
+  const wmax=Math.min(xmax,tH)*0.9999;
+  let w=wmax;
+  if(wmax/A-ytop(wmax)>0){let lo=0,hi=wmax;for(let i=0;i<50;i++){const m=(lo+hi)/2;(m/A-ytop(m)>0)?hi=m:lo=m;}w=lo;}
+  return tH/w;
+}
+
+/* ---------- Render ---------- */
+function draw(w,h,forceNoCompare){
+  gl.viewport(0,0,w,h);
+  const p=P(),cmp=st.compare&&!forceNoCompare;
+  gl.useProgram(prog);
+  gl.uniform1f(loc.d,cmp?0:p.d);
+  gl.uniform1f(loc.tanH,Math.tan(p.fov*Math.PI/360*1));  // 半视场角 = FOV/2
+  gl.uniform1f(loc.zoom,cmp?1:p.zoom);
+  gl.uniform1f(loc.A,aspect());
+  gl.uniform1i(loc.tex,0);
+  gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+}
+function layout(){
+  const r=$('stage').getBoundingClientRect(),A=aspect();
+  let w=r.width,h=w/A;if(h>r.height){h=r.height;w=h*A;}
+  cv.style.width=w+'px';cv.style.height=h+'px';
+  const dpr=Math.min(devicePixelRatio||1,2);
+  let bw=Math.round(w*dpr),bh=Math.round(h*dpr);
+  if(cv.width!==bw||cv.height!==bh){cv.width=bw;cv.height=bh;}
+  st.dirty=true;
+}
+function frame(){
+  if(gl&&st.hasSrc){
+    if(st.mode==='cam'){
+      if(video.readyState>=2&&video.videoWidth){
+        if(st.lastVW!==video.videoWidth){st.lastVW=video.videoWidth;layout();}
+        gl.bindTexture(gl.TEXTURE_2D,tex);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);
+        syncAuto();draw(cv.width,cv.height);
+      }
+    }else if(st.dirty){syncAuto();draw(cv.width,cv.height);}
+    st.dirty=false;
+  }
+  requestAnimationFrame(frame);
+}
+function syncAuto(){
+  if(!st.auto)return;
+  const p=P();const z=Math.min(2,Math.max(.5,autoZoom(p.d,p.fov,aspect())));
+  $('zoom').value=z;ui();
+}
+function ui(){$('dO').textContent=(+$('d').value).toFixed(2);$('fovO').textContent=$('fov').value+'°';$('zoomO').textContent=(+$('zoom').value).toFixed(2)+'×';}
+
+/* ---------- Texture upload ---------- */
+function setTexParams(mip){
+  const f=mip?gl.LINEAR_MIPMAP_LINEAR:gl.LINEAR;
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,f);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+}
+async function loadFile(f){
+  msg('加载中…');
+  try{
+    let bmp;
+    try{bmp=await createImageBitmap(f,{imageOrientation:'from-image'});}
+    catch(e){bmp=await new Promise((ok,no)=>{const i=new Image();i.onload=()=>ok(i);i.onerror=no;i.src=URL.createObjectURL(f);});}
+    const W=bmp.width||bmp.naturalWidth,H=bmp.height||bmp.naturalHeight;
+    st.imgW=W;st.imgH=H;st.name=f.name.replace(/\.[^.]+$/,'');
+    let src=bmp,tw=W,th=H;
+    if(Math.max(W,H)>MAXTEX){ // 超出纹理上限则缩小
+      const k=MAXTEX/Math.max(W,H);tw=Math.floor(W*k);th=Math.floor(H*k);
+      const c=document.createElement('canvas');c.width=tw;c.height=th;c.getContext('2d').drawImage(bmp,0,0,tw,th);src=c;
+    }
+    gl.bindTexture(gl.TEXTURE_2D,tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,src);
+    const mip=isGL2;if(mip)gl.generateMipmap(gl.TEXTURE_2D);
+    setTexParams(mip);
+    st.hasSrc=true;st.mode==='photo'&&layout();
+    msg(`已载入 ${W}×${H}`+(tw!==W?`（纹理缩至 ${tw}×${th}）`:''));
+  }catch(e){msg('图片载入失败：'+e);}
+}
+$('pick').onclick=()=>$('file').click();
+$('file').onchange=e=>{if(e.target.files[0])loadFile(e.target.files[0]);e.target.value='';};
+
+/* ---------- Camera ---------- */
+function stopCam(){if(st.stream){st.stream.getTracks().forEach(t=>t.stop());st.stream=null;}video.srcObject=null;}
+async function listCams(){
+  try{
+    const ds=(await navigator.mediaDevices.enumerateDevices()).filter(d=>d.kind==='videoinput');
+    const cur=st.stream&&st.stream.getVideoTracks()[0].getSettings().deviceId;
+    $('camSel').innerHTML=ds.map((d,i)=>`<option value="${d.deviceId}" ${d.deviceId===cur?'selected':''}>${d.label||'摄像头 '+(i+1)}</option>`).join('');
+  }catch(e){}
+}
+async function startCam(id){
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){msg('当前环境不支持摄像头（需 HTTPS 或 localhost）');return;}
+  stopCam();
+  try{
+    const v=id?{deviceId:{exact:id},width:{ideal:4000},height:{ideal:3000}}:{facingMode:{ideal:'environment'},width:{ideal:4000},height:{ideal:3000}};
+    st.stream=await navigator.mediaDevices.getUserMedia({video:v,audio:false});
+    video.srcObject=st.stream;await video.play();
+    st.hasSrc=true;st.lastVW=0;await listCams();msg('');
+  }catch(e){msg('摄像头不可用：'+(e.name||e)+'（file:// 下通常被禁止）');}
+}
+$('camStart').onclick=()=>startCam();
+$('camSel').onchange=e=>startCam(e.target.value);
+
+/* ---------- Tabs ---------- */
+function setMode(m){
+  st.mode=m;st.hasSrc=false;
+  $('tabPhoto').classList.toggle('on',m==='photo');$('tabCam').classList.toggle('on',m==='cam');
+  $('photoCtl').classList.toggle('hide',m!=='photo');
+  $('camCtl').classList.toggle('hide',m!=='cam');$('camNote').classList.toggle('hide',m!=='cam');
+  $('png').textContent=m==='cam'?'抓拍 PNG':'导出 PNG';$('jpg').textContent=m==='cam'?'抓拍 JPEG':'导出 JPEG';
+  $('snap').classList.toggle('hide',m!=='cam');
+  if(m==='photo'){stopCam();st.hasSrc=!!st.imgW&&uploadedPhoto();}
+  else{if(gl)gl.clearColor(0,0,0,1);if(st.imgW)photoBackup();}
+  layout();
+}
+// 切换模式时纹理会被覆盖，需要重新载入照片：保留 File 引用
+let lastFile=null;
+const _lf=loadFile;loadFile=async function(f){lastFile=f;return _lf(f);};
+function uploadedPhoto(){if(lastFile){_lf(lastFile);}return false;}
+function photoBackup(){}
+$('tabPhoto').onclick=()=>setMode('photo');
+$('tabCam').onclick=()=>setMode('cam');
+
+/* ---------- Controls ---------- */
+['d','fov','zoom'].forEach(id=>$(id).addEventListener('input',()=>{
+  if(id==='zoom'&&st.auto)setAuto(false);ui();st.dirty=true;}));
+function setAuto(v){st.auto=v;$('auto').classList.toggle('on',v);st.dirty=true;}
+$('auto').onclick=()=>setAuto(!st.auto);
+
+/* 长按对比 + 双指缩放 */
+const ptrs=new Map();let pinch0=0,z0=1,lpTimer=0;
+const stage=$('stage');
+stage.addEventListener('pointerdown',e=>{
+  stage.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  if(ptrs.size===1){lpTimer=setTimeout(()=>{st.compare=true;st.dirty=true;},250);}
+  else{clearTimeout(lpTimer);st.compare=false;
+    const [a,b]=[...ptrs.values()];pinch0=Math.hypot(a[0]-b[0],a[1]-b[1]);z0=+$('zoom').value;st.dirty=true;}
+});
+stage.addEventListener('pointermove',e=>{
+  if(!ptrs.has(e.pointerId))return;ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+  if(ptrs.size===2&&pinch0){
+    const [a,b]=[...ptrs.values()];const k=Math.hypot(a[0]-b[0],a[1]-b[1])/pinch0;
+    if(st.auto)setAuto(false);
+    $('zoom').value=Math.min(2,Math.max(.5,z0*k));ui();st.dirty=true;
+  }
+});
+function up(e){ptrs.delete(e.pointerId);clearTimeout(lpTimer);if(st.compare){st.compare=false;st.dirty=true;}pinch0=0;}
+stage.addEventListener('pointerup',up);stage.addEventListener('pointercancel',up);
+stage.addEventListener('contextmenu',e=>e.preventDefault());
+
+/* ---------- Export ---------- */
+async function exportImg(type){
+  if(!gl||!st.hasSrc){msg('请先载入照片或开启摄像头');return;}
+  let W,H;
+  if(st.mode==='photo'){W=st.imgW;H=st.imgH;}else{W=video.videoWidth;H=video.videoHeight;}
+  const k=Math.min(1,MAXTEX/Math.max(W,H));W=Math.floor(W*k);H=Math.floor(H*k);
+  msg(`渲染 ${W}×${H}…`);
+  const ow=cv.width,oh=cv.height;
+  await new Promise(r=>setTimeout(r,30));
+  try{
+    if(st.mode==='cam'){gl.bindTexture(gl.TEXTURE_2D,tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);}
+    cv.width=W;cv.height=H;syncAuto();draw(W,H,true);
+    const mime=type==='png'?'image/png':'image/jpeg';
+    const blob=await new Promise(r=>cv.toBlob(r,mime,0.95));
+    if(!blob)throw new Error('画布过大，toBlob 失败');
+    const a=document.createElement('a');a.href=URL.createObjectURL(blob);
+    a.download=(st.mode==='photo'?st.name:'camera')+'_panini.'+(type==='png'?'png':'jpg');
+    document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+    msg(`已导出 ${W}×${H}`);
+  }catch(e){msg('导出失败：'+e.message);}
+  cv.width=ow;cv.height=oh;st.dirty=true;
+}
+$('png').onclick=()=>exportImg('png');
+$('jpg').onclick=()=>exportImg('jpg');
+$('snap').onclick=()=>exportImg('png');
+
+addEventListener('resize',layout);
+if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia))$('camNote').style.color='#ffb454';
+ui();layout();requestAnimationFrame(frame);
+</script>
+</body>
+</html>
