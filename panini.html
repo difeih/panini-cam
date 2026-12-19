@@ -151,6 +151,7 @@ function frame(){
         if(st.lastVW!==video.videoWidth){st.lastVW=video.videoWidth;layout();}
         gl.bindTexture(gl.TEXTURE_2D,tex);
         gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);
+        setTexParams(false); // 视频纹理无 mipmap，必须用 LINEAR，否则纹理不完整会显示全黑
         syncAuto();draw(cv.width,cv.height);
       }
     }else if(st.dirty){syncAuto();draw(cv.width,cv.height);}
@@ -277,7 +278,7 @@ async function exportImg(type){
   const ow=cv.width,oh=cv.height;
   await new Promise(r=>setTimeout(r,30));
   try{
-    if(st.mode==='cam'){gl.bindTexture(gl.TEXTURE_2D,tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);}
+    if(st.mode==='cam'){gl.bindTexture(gl.TEXTURE_2D,tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);setTexParams(false);}
     cv.width=W;cv.height=H;syncAuto();draw(W,H,true);
     const mime=type==='png'?'image/png':'image/jpeg';
     const blob=await new Promise(r=>cv.toBlob(r,mime,0.95));
